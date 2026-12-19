@@ -18,26 +18,29 @@ from telegram.error import BadRequest
 # ══════════════════════════════════════════════════════════════════
 #  ⚙️  CONFIG (HARDCODED)
 # ══════════════════════════════════════════════════════════════════
-BOT_TOKEN      = "8794125671:AAEJltnbzbA9ITaN09wuZ0byV0QDqVZXAAY"
-OWNER_ID       = 7302427268
-OWNER_USERNAME = "l_Smoke_ll"
-MONGO_URI      = "mongodb+srv://yb131567_db_user:R8zxuvc9Qn999Arg@cluster0.drjaxl8.mongodb.net/telegram_bot?retryWrites=true&w=majority"
-SUPPORT_GROUP  = "https://t.me/+6JT140NC2VtkODk1"
-LOG_GROUP_ID   = 0
+BOT_TOKEN      = os.getenv("BOT_TOKEN", "")
+OWNER_ID       = int(os.getenv("OWNER_ID", "0"))
+OWNER_USERNAME = os.getenv("OWNER_USERNAME", "")
+MONGO_URI      = os.getenv("MONGO_URI", "")
+SUPPORT_GROUP  = os.getenv("SUPPORT_GROUP", "")
+LOG_GROUP_ID   = int(os.getenv("LOG_GROUP_ID", "0"))
 
 # ── APIs ──
-TG2PHONE_API_URL  = "https://project-fawn-eight-95.vercel.app/tg2phone/api"
-TG2PHONE_API_KEY  = "yadav"   # Hardcoded key
+TG2PHONE_API_URL  = os.getenv("TG2PHONE_API_URL", "https://project-fawn-eight-95.vercel.app/tg2phone/api")
+TG2PHONE_API_KEY  = os.getenv("TG2PHONE_API_KEY", "")
 
 # ── Phone Lookup API ──
-PHONE_API_URL     = "https://nmdllpezcocquamhgpmb.supabase.co/functions/v1/lookup"
+PHONE_API_URL     = os.getenv("PHONE_API_URL", "https://nmdllpezcocquamhgpmb.supabase.co/functions/v1/lookup")
 
 # ── Force Subscribe Channels ──
-REQUIRED_CHANNELS = ["@datacheak", "@Josap03"]
+REQUIRED_CHANNELS = [
+    ch.strip() for ch in os.getenv("REQUIRED_CHANNELS", "@datacheak,@Josap03").split(",")
+    if ch.strip()
+]
 
 # ── Daily Limit ──
-DAILY_LIMIT = 10
-SHARE_BONUS = 3
+DAILY_LIMIT = int(os.getenv("DAILY_LIMIT", "10"))
+SHARE_BONUS = int(os.getenv("SHARE_BONUS", "3"))
 
 logging.basicConfig(format="%(asctime)s | %(levelname)s | %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -484,11 +487,11 @@ async def user_profile_text(user_id: int, full_name: str) -> str:
     role   = "👑 Owner" if is_owner(user_id) else "👤 User"
 
     today = datetime.now().strftime("%Y-%m-%d")
-    if u.get("last_reset_date") != today:
+    if not u or u.get("last_reset_date") != today:
         daily = 0
     else:
         daily = u.get("daily_lookups", 0)
-    extra = u.get("extra_lookups", 0)
+    extra = u.get("extra_lookups", 0) if u else 0
     limit = DAILY_LIMIT + extra
     remaining = limit - daily if limit > daily else 0
 
@@ -514,4 +517,299 @@ async def perform_lookup(update: Update, ctx: ContextTypes.DEFAULT_TYPE, query: 
 
     allowed, msg, kb = await check_and_increment_lookup(user_id)
     if not allowed:
-        reply_fn = update.message.reply_text if update.message else update.callba
+        target = update.effective_message
+        if target:
+            await safe_send(target.reply_text, msg, reply_markup=kb)
+        return
+
+    query = query.strip()
+    if not query:
+        await safe_send(
+            update.effective_message.reply_text,
+            "❌ <b>Please enter a valid username or phone number.</b>",
+            reply_markup=back_kb(),
+        )
+        return
+
+    if update.callback_query:
+        await update.callback_query.answer()
+
+    waiting = await safe_send(
+        update.effective_message.reply_text,
+        "🔎 <b>Searching...</b>",
+    )
+
+    if re.fullmatch(r"[\d+\-() ]{7,20}", query):
+        number = re.sub(r"[^\d+]", "", query)
+        data = await fetch_phone_info(number)
+        text = format_phone_result(data, number)
+        ltype = "phone"
+        result_name = ""
+        result_id = ""
+    else:
+        data = await fetch_info(query)
+        if not data.get("success"):
+            text = f"❌ <b>Not found</b>\n\n{hv(data.get('message', 'No result found'))}"
+        else:
+            text = format_tg_result(data)
+        ltype = "telegram"
+        result_name = data.get("full_name", "") if data.get("success") else ""
+        result_id = str(data.get("user_id", "")) if data.get("success") else ""
+        number = query
+
+    await save_lookup(
+        user_id,
+        query,
+        ltype,
+        result_name=result_name,
+        result_id=result_id,
+        phone=number if ltype == "phone" else "",
+    )
+
+    if waiting:
+        try:
+            await waiting.edit_text(text, parse_mode=HTML, reply_markup=back_kb())
+            return
+        except BadRequest:
+            pass
+    await safe_send(update.effective_message.reply_text, text, reply_markup=back_kb())
+
+
+# ── Start & menu ─────────────────────────────────────────────────
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await upsert_user(update.effective_user)
+    if not await ensure_membership(update, context):
+        return
+
+    text = (
+        "👋 <b>Welcome!</b>\n\n"
+        "Send a Telegram username or phone number to search.\n"
+        "For Telegram usernames, @ is optional."
+    )
+    await safe_send(
+        update.effective_message.reply_text,
+        text,
+        reply_markup=main_menu_kb(update.effective_user.id),
+    )
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await cmd_start(update, context)
+
+
+# ── Text & callbacks ─────────────────────────────────────────────
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.text:
+        return
+    if not await ensure_membership(update, context):
+        return
+
+    text = update.message.text.strip()
+    if context.user_data.get("broadcast"):
+        await handle_broadcast(update, context)
+        return
+
+    if re.fullmatch(r"[\d+\-() ]{7,20}", text):
+        await perform_lookup(update, context, text)
+    else:
+        query = text[1:] if text.startswith("@") else text
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", query):
+            await safe_send(
+                update.message.reply_text,
+                "❌ <b>Enter a valid Telegram username or phone number.</b>",
+                reply_markup=back_kb(),
+            )
+            return
+        await safe_send(
+            update.message.reply_text,
+            "Choose lookup type:",
+            reply_markup=two_button_kb(query),
+        )
+
+
+async def handle_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update.effective_user.id):
+        context.user_data.pop("broadcast", None)
+        return
+    if not update.message or not update.message.text:
+        await safe_send(update.message.reply_text, "❌ Broadcast text is required.")
+        return
+
+    users = await get_all_users()
+    sent = failed = 0
+    for user in users:
+        try:
+            await context.bot.send_message(
+                chat_id=user["user_id"],
+                text=update.message.text,
+            )
+            sent += 1
+        except Exception:
+            failed += 1
+    context.user_data.pop("broadcast", None)
+    await safe_send(
+        update.message.reply_text,
+        f"📢 <b>Broadcast complete</b>\n"
+        f"├ Sent: {sent}\n"
+        f"└ Failed: {failed}",
+        reply_markup=owner_panel_kb(),
+    )
+
+
+async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    data = query.data or ""
+    await query.answer()
+
+    if data == "verify_membership":
+        context.user_data.pop("verified_membership", None)
+        if await ensure_membership(update, context):
+            await safe_edit(
+                query.message,
+                "✅ <b>Membership verified!</b>\n\nSend a username or phone number.",
+                reply_markup=main_menu_kb(update.effective_user.id),
+            )
+        return
+
+    if data == "main_menu":
+        await safe_edit(
+            query.message,
+            "🏠 <b>Main Menu</b>\n\nSend a username or phone number.",
+            reply_markup=main_menu_kb(update.effective_user.id),
+        )
+        return
+
+    if data == "my_account":
+        text = await user_profile_text(
+            update.effective_user.id,
+            update.effective_user.full_name,
+        )
+        await safe_edit(query.message, text, reply_markup=back_kb())
+        return
+
+    if data == "my_history":
+        history = await get_user_history(update.effective_user.id)
+        if not history:
+            text = "📜 <b>Lookup History</b>\n\nNo searches yet."
+        else:
+            lines = ["📜 <b>Lookup History</b>\n"]
+            for item in history[:10]:
+                icon = "📱" if item.get("type") == "phone" else "📲"
+                lines.append(
+                    f"{icon} <code>{hv(item.get('query'))}</code>\n"
+                    f"└ {hv(item.get('searched_at'))}"
+                )
+            text = "\n".join(lines)
+        await safe_edit(query.message, text, reply_markup=back_kb())
+        return
+
+    if data == "share_bonus":
+        user = await get_user(update.effective_user.id)
+        if user and not user.get("has_shared_bonus", False):
+            await _mdb.users.update_one(
+                {"user_id": update.effective_user.id},
+                {"$inc": {"extra_lookups": SHARE_BONUS},
+                 "$set": {"has_shared_bonus": True}},
+            )
+            text = f"✅ <b>Bonus activated!</b>\nYou received +{SHARE_BONUS} extra lookups."
+        else:
+            text = "❌ <b>Share bonus already claimed.</b>"
+        await safe_edit(query.message, text, reply_markup=back_kb())
+        return
+
+    if data.startswith("search_tg:"):
+        await perform_lookup(update, context, data.split(":", 1)[1])
+        return
+    if data.startswith("search_ph:"):
+        await perform_lookup(update, context, data.split(":", 1)[1])
+        return
+
+    if not is_owner(update.effective_user.id):
+        await safe_edit(query.message, "⛔ <b>Owner access required.</b>", reply_markup=back_kb())
+        return
+
+    if data == "owner_panel":
+        await safe_edit(
+            query.message,
+            "🛠 <b>Owner Panel</b>",
+            reply_markup=owner_panel_kb(),
+        )
+    elif data == "owner_users":
+        users = await get_all_users()
+        lines = ["👥 <b>Registered Users</b>\n"]
+        for user in users[:30]:
+            username = f"@{he(user.get('username'))}" if user.get("username") else "—"
+            lines.append(
+                f"<code>{user['user_id']}</code> | {username}"
+            )
+        if not users:
+            lines.append("No users yet.")
+        await safe_edit(query.message, "\n".join(lines), reply_markup=back_kb())
+    elif data == "owner_stats":
+        users = await get_all_users()
+        total = len(users)
+        lookups = sum(u.get("total_lookups", 0) for u in users)
+        phone = sum(u.get("total_phone_lookups", 0) for u in users)
+        await safe_edit(
+            query.message,
+            "📊 <b>Bot Statistics</b>\n\n"
+            f"👥 Users: <b>{total}</b>\n"
+            f"📲 Telegram lookups: <b>{lookups}</b>\n"
+            f"📱 Phone lookups: <b>{phone}</b>",
+            reply_markup=back_kb(),
+        )
+    elif data == "owner_broadcast":
+        context.user_data["broadcast"] = True
+        await safe_edit(
+            query.message,
+            "📢 <b>Broadcast</b>\n\nSend the message to broadcast.",
+            reply_markup=cancel_kb(),
+        )
+
+
+# ── Application entrypoint ───────────────────────────────────────
+async def post_init(application: Application):
+    if not MONGO_URI:
+        raise RuntimeError("MONGO_URI environment variable is required")
+    await init_db()
+    logger.info("Database and handlers initialized")
+
+
+async def post_shutdown(application: Application):
+    global _mongo_client
+    if _mongo_client:
+        _mongo_client.close()
+
+
+def main():
+    missing = []
+    if not BOT_TOKEN:
+        missing.append("BOT_TOKEN")
+    if not MONGO_URI:
+        missing.append("MONGO_URI")
+    if OWNER_ID == 0:
+        missing.append("OWNER_ID")
+    if missing:
+        raise RuntimeError("Missing required environment variables: " + ", ".join(missing))
+
+    application = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
+    )
+    application.add_handler(CommandHandler("start", cmd_start))
+    application.add_handler(CommandHandler("help", cmd_help))
+    application.add_handler(CallbackQueryHandler(callback_handler))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    application.run_polling(
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=True,
+    )
+
+
+if __name__ == "__main__":
+    main()
